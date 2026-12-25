@@ -1,0 +1,103 @@
+name: Publish macOS 1.0.0
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/macos-1.0.0.yml]
+
+permissions:
+  contents: read
+
+env:
+  CODE_REPO: Programmer7-dev/CraftedResistanceCode
+  RELEASE_REPO: Programmer7-dev/CraftedResistance
+  TAG: 1.0.0
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            label: macos-arm64
+          - os: macos-15-intel
+            label: macos-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout private game code
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CODE_REPO }}
+          token: ${{ secrets.CODE_TOKEN }}
+          ref: macos-support
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '22'
+      - run: chmod +x gradlew
+      - run: ./gradlew --console=plain launcherJar libsZip
+      - run: bash .github/scripts/make-macos-dmg.sh 1.0.0 ${{ matrix.label }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.label }}
+          path: build/installer/CraftedResistance-1.0.0-${{ matrix.label }}.dmg
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: installers
+          merge-multiple: true
+      - name: Publish installers and checksums
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          set -euo pipefail
+          for label in macos-arm64 macos-x64; do
+            f="installers/CraftedResistance-1.0.0-${label}.dmg"
+            test -s "$f"
+            sha256sum "$f" | awk '{print $1}' > "$f.sha256"
+            gh release upload "$TAG" "$f" "$f.sha256" --repo "$RELEASE_REPO" --clobber
+          done
+      - name: Update website metadata
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, json, os, urllib.request
+          repo = os.environ['RELEASE_REPO']
+          tag = os.environ['TAG']
+          url = f'https://api.github.com/repos/{repo}/contents/script.js'
+          headers = {'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Accept': 'application/vnd.github+json'}
+          def request(data=None):
+              with urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers)) as response:
+                  return json.load(response)
+          current = request()
+          source = base64.b64decode(current['content']).decode()
+          start = source.index("id: '1.0.0',")
+          end = source.index("id: 'beta 1.0',", start)
+          block = source[start:end]
+          for label in ('macos-arm64', 'macos-x64'):
+              name = f'CraftedResistance-{tag}-{label}.dmg'
+              with open('installers/' + name, 'rb') as f:
+                  digest = hashlib.file_digest(f, 'sha256').hexdigest()
+              size = f"{os.path.getsize('installers/' + name) / 1000000:.0f} MB"
+              download = f'https://github.com/{repo}/releases/download/{tag}/{name}'
+              for section, value in [('sizes', size), ('checksums', digest), ('builds', download)]:
+                  marker = section + ': {'
+                  import re
+                  pattern = r"\s*'" + re.escape(label) + r"':\s*'[^']*',?"
+                  before, rest = block.split(marker, 1)
+                  section_end = rest.index('}')
+                  entries = re.sub(pattern, '', rest[:section_end])
+                  block = before + marker + f"\n                '{label}': '{value}'," + entries + rest[section_end:]
+          updated = source[:start] + block + source[end:]
+          data = json.dumps({'message': 'Publish macOS 1.0.0 download links', 'content': base64.b64encode(updated.encode()).decode(), 'sha': current['sha'], 'branch': 'main'}).encode()
+          request(data)
+          PY
