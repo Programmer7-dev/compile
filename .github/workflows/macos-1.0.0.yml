@@ -15,7 +15,8 @@ env:
   TAG: 1.0.0
 
 jobs:
-  build:
+  build-and-publish:
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -46,21 +47,13 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  publish:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          path: installers
-          merge-multiple: true
       - name: Publish installers and checksums
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           set -euo pipefail
-          for label in macos-arm64 macos-x64; do
-            f="installers/CraftedResistance-1.0.0-${label}.dmg"
+          for label in ${{ matrix.label }}; do
+            f="build/installer/CraftedResistance-1.0.0-${label}.dmg"
             test -s "$f"
             sha256sum "$f" | awk '{print $1}' > "$f.sha256"
             gh release upload "$TAG" "$f" "$f.sha256" --repo "$RELEASE_REPO" --clobber
@@ -69,7 +62,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
-          python3 - <<'PY'
+          for attempt in 1 2 3 4 5; do
+          if python3 - <<'PY'
           import base64, hashlib, json, os, re, urllib.request
           repo = os.environ['RELEASE_REPO']
           tag = os.environ['TAG']
@@ -83,9 +77,9 @@ jobs:
           start = source.index("id: '1.0.0',")
           end = source.index("id: 'beta 1.0',", start)
           block = source[start:end]
-          for label in ('macos-arm64', 'macos-x64'):
+          for label in ('${{ matrix.label }}',):
               name = f'CraftedResistance-{tag}-{label}.dmg'
-              path = 'installers/' + name
+              path = 'build/installer/' + name
               with open(path, 'rb') as f:
                   digest = hashlib.file_digest(f, 'sha256').hexdigest()
               size = f"{os.path.getsize(path) / 1000000:.0f} MB"
@@ -101,3 +95,7 @@ jobs:
           data = json.dumps({'message': 'Publish macOS 1.0.0 download links', 'content': base64.b64encode(updated.encode()).decode(), 'sha': current['sha'], 'branch': 'main'}).encode()
           request(data)
           PY
+          then break; fi
+          if [ "$attempt" = 5 ]; then exit 1; fi
+          sleep $((attempt * 5))
+          done
